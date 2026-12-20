@@ -1,0 +1,19 @@
+# recorded data stays out of git: scans and results contain images of the rooms that were mapped
+scans/
+example_run/
+livingroom_map/
+slam_depth_demo/
+viewer/cloud.bin
+viewer/meta.json
+# run logs and local state
+drive_log.csv
+shadow_log.csv
+.goto_localize.log
+camera_settings_backup.json
+__pycache__/
+*.pyc
+.DS_Store
+.claude/
+sv/
+runs/
+config.local

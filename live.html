@@ -1,0 +1,39 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Almond live scan</title>
+<style>
+ body{margin:0;background:#111;color:#eee;font-family:-apple-system,system-ui,sans-serif}
+ .wrap{display:flex;flex-direction:column;align-items:center;gap:10px;padding:10px}
+ img{max-width:98vw;max-height:72vh;border:1px solid #333;border-radius:8px;background:#000}
+ .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:15px}
+ .pill{padding:6px 12px;border-radius:20px;font-weight:600}
+ .k{color:#9ab;margin-right:4px}.v{font-variant-numeric:tabular-nums}
+ .ok{background:#163;color:#6f6}.search{background:#630;color:#fc6}.bad{background:#611;color:#f88}.idle{background:#333;color:#aaa}
+</style></head><body><div class="wrap">
+ <div class="bar">
+  <span id="state" class="pill idle">—</span>
+  <span><span class="k">fps</span><span class="v" id="fps">—</span></span>
+  <span><span class="k">frames</span><span class="v" id="frames">—</span></span>
+  <span><span class="k">tracked</span><span class="v" id="tracked">—</span></span>
+  <span><span class="k">pos(m)</span><span class="v" id="pos">—</span></span>
+  <span><span class="k">map</span><span class="v" id="map">—</span></span>
+  <span><span class="k">t</span><span class="v" id="t">—</span>s</span>
+ </div>
+ <img id="feed" alt="live feed">
+</div>
+<script>
+ const feed=document.getElementById('feed');
+ function refreshImg(){ feed.src='frame.jpg?_='+Date.now(); }
+ async function refreshStatus(){
+  try{
+   const r=await fetch('status.json?_='+Date.now()); const s=await r.json();
+   const el=document.getElementById('state'); el.textContent=s.state||'—';
+   el.className='pill '+(s.state==='OK'?'ok':s.state==='SEARCHING'?'search':s.state==='UNAVAILABLE'?'bad':'idle');
+   document.getElementById('fps').textContent=s.fps??'—';
+   document.getElementById('frames').textContent=s.frames??'—';
+   document.getElementById('tracked').textContent=s.tracked??'—';
+   document.getElementById('pos').textContent=s.pos?('['+s.pos.join(', ')+']'):'—';
+   document.getElementById('map').textContent=s.mapping??'—';
+   document.getElementById('t').textContent=s.elapsed??'—';
+  }catch(e){}
+ }
+ setInterval(refreshImg,350); setInterval(refreshStatus,500); refreshImg(); refreshStatus();
+</script></body></html>

@@ -1,0 +1,17 @@
+# Copy this file to config.local and edit it. Every line is optional.
+
+# How to reach the robot's computer over SSH. Either a Host name from ~/.ssh/config or user@address.
+# Login must work without a password prompt (ssh-copy-id).
+SLAM_ROBOT=axol
+
+# Serial number of the ZED camera to use. Leave empty to use the first camera the ZED SDK finds.
+# List cameras on the robot with:  ZED_Explorer --all
+SLAM_CAMERA_SERIAL=
+
+# Only needed for driving (goto.sh):
+# Width of the square base in metres (Almond's Jelly base is 0.606).
+SLAM_BASE_SIZE=0.606
+# Where the camera sits relative to the base's turning centre, in metres.
+# Measure it with:  python3 calibrate_camera_offset.py   (after a drive that included a long turn on the spot)
+SLAM_CAM_AHEAD=0
+SLAM_CAM_LEFT=0

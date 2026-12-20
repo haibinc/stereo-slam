@@ -1,0 +1,283 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Almond 3D map</title>
+<style>
+ html,body{margin:0;height:100%;background:#0d0f12;color:#e8eaed;font-family:-apple-system,system-ui,sans-serif;overflow:hidden}
+ #c{display:block;width:100vw;height:100vh;cursor:grab} #c:active{cursor:grabbing} #c.pick{cursor:crosshair}
+ #hud{position:fixed;top:10px;left:10px;right:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:13px;pointer-events:none}
+ #hud>*{background:#1c2026cc;border:1px solid #333a44;border-radius:8px;padding:6px 10px;pointer-events:auto}
+ button{color:#e8eaed;cursor:pointer;font:inherit;background:none;border:0;padding:0} #hud>button:hover{background:#2a303a}
+ .pill{font-weight:700}.ok{color:#6f6}.search{color:#fc6}.bad{color:#f88}.idle{color:#9aa}
+ #help{position:fixed;bottom:10px;left:10px;font-size:12px;color:#9aa;background:#1c2026cc;border-radius:8px;padding:6px 10px;max-width:46vw}
+ input[type=range]{vertical-align:middle;width:90px}
+ #labels{position:fixed;top:56px;right:10px;font-size:13px;background:#1c2026cc;border:1px solid #333a44;border-radius:8px;padding:8px 10px;max-height:50vh;overflow:auto;min-width:150px}
+ #labels h4{margin:0 0 6px;font-size:12px;color:#9aa;font-weight:600} #labels .row{display:flex;justify-content:space-between;gap:12px;padding:2px 0}
+ #labels .x{color:#f88;cursor:pointer} #labels .n{cursor:pointer} #labels .n:hover{text-decoration:underline}
+ #picking{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #333a44;color:#fc6} #picking button{color:#fc6;text-decoration:underline;margin-right:10px}
+ #hud,#labels{z-index:5} .tag{z-index:1;position:fixed;transform:translate(-50%,-100%);font-size:12px;font-weight:600;color:#111;background:#ffd84d;border-radius:4px;padding:1px 6px;pointer-events:none;white-space:nowrap}
+ #pipwrap{position:fixed;right:10px;bottom:10px;width:34vw;max-width:520px;border:1px solid #333a44;border-radius:8px;overflow:hidden;display:none;cursor:zoom-in;background:#000}
+ #pipwrap.big{width:64vw;max-width:none;cursor:zoom-out} #pipwrap img,#pipwrap canvas{display:block;width:100%} #pipwrap canvas{position:absolute;left:0;top:0;height:100%}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="hud">
+ <span id="state" class="pill idle">loading…</span>
+ <span><span id="npts">0</span> points</span>
+ <span id="live"></span>
+ <button id="top">Top view</button><button id="side">Angled view</button><button id="fit">Re-center</button>
+ <span>point size <input id="ps" type="range" min="5" max="80" value="25"></span>
+ <label><input id="follow" type="checkbox"> follow camera</label>
+ <button id="add">+ Add label</button>
+ <button id="robotview">Robot top view</button>
+ <span title="Extra clearance around Jelly's 0.61 m base on every side">safety margin <input id="margin" type="number" min="0" max="2" step="0.05" value="0.25" style="width:52px;background:#111;color:#eee;border:1px solid #444;border-radius:4px"> m</span>
+ <span title="How far the camera sits ahead of the centre of the base">camera ahead of base <input id="camoff" type="number" min="-1" max="1" step="0.005" value="0" style="width:52px;background:#111;color:#eee;border:1px solid #444;border-radius:4px"> m</span>
+ <span id="clear" class="pill idle" style="display:none"></span>
+ <span id="guide" class="pill" style="display:none;font-size:16px;color:#7fe7ff"></span>
+</div>
+<div id="labels"><h4>LABELS</h4><div id="list"></div>
+ <div id="picking"><div id="pickmsg"></div><button id="done">Done</button><button id="cancel">Cancel</button></div></div>
+<div id="goalbox" style="display:none;position:fixed;left:50%;bottom:54px;transform:translateX(-50%);z-index:6;background:#1c2026ee;border:1px solid #4a5361;border-radius:10px;padding:10px 14px;font-size:14px;text-align:center;max-width:560px">
+ <div id="goalmsg" style="margin-bottom:8px"></div>
+ <button id="goalgo" disabled style="font-size:15px;padding:5px 18px">Go here</button> <button id="goalreset">Start over</button>
+</div>
+<div id="tags"></div>
+<div id="help">drag = rotate · shift+drag or right-drag = move · scroll = zoom · green dot = camera · red = path · green square = robot base · yellow square = safety perimeter (red if something is inside) · cyan line = route to the goal (pink ✕).
+ To label: “+ Add label”, type a name, click a few points on the object (its corners/edges), then Done.</div>
+<div id="pipwrap"><img id="pip" alt=""><canvas id="ov"></canvas></div>
+<script>
+const $=id=>document.getElementById(id);
+// ---------- camera picture + label overlay ----------
+const pip=$('pip'),pipwrap=$('pipwrap'),ov=$('ov');let pipOn=true,meta={};
+pip.onload=()=>{pipwrap.style.display='block';drawOverlay();};pip.onerror=()=>{pipOn=false;pipwrap.style.display='none';};
+setInterval(()=>{if(pipOn)pip.src='frame.jpg?_='+Date.now();},400);
+pipwrap.onclick=()=>pipwrap.classList.toggle('big');
+function boxCorners(b){const[a,c]=[b.min,b.max],o=[];for(let i=0;i<8;i++)o.push([i&1?c[0]:a[0],i&2?c[1]:a[1],i&4?c[2]:a[2]]);return o;}
+const EDGES=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
+function toPixel(p,T,k){ // world point -> pixel in the camera picture (camera frame: x forward, y left, z up)
+ const d=[p[0]-T[3],p[1]-T[7],p[2]-T[11]];
+ const x=T[0]*d[0]+T[4]*d[1]+T[8]*d[2], y=T[1]*d[0]+T[5]*d[1]+T[9]*d[2], z=T[2]*d[0]+T[6]*d[1]+T[10]*d[2];
+ if(x<0.15)return null;return[k[2]-k[0]*y/x,k[3]-k[1]*z/x,x];
+}
+function drawOverlay(){
+ const w=pip.clientWidth,h=pip.clientHeight;if(!w)return;ov.width=w;ov.height=h;const g=ov.getContext('2d');g.clearRect(0,0,w,h);
+ const T=meta.T,k=meta.cam;if(!T||!k||!labels.length)return;const s=w/k[4];
+ g.lineWidth=2;g.font='600 13px -apple-system,system-ui,sans-serif';
+ for(const b of labels){const px=boxCorners(b).map(p=>toPixel(p,T,k));if(px.some(p=>!p))continue;
+  const xs=px.map(p=>p[0]*s),ys=px.map(p=>p[1]*s);
+  if(Math.max(...xs)<0||Math.min(...xs)>w||Math.max(...ys)<0||Math.min(...ys)>h)continue;
+  g.strokeStyle='#ffd84d';g.beginPath();for(const[a,c]of EDGES){g.moveTo(xs[a],ys[a]);g.lineTo(xs[c],ys[c]);}g.stroke();
+  const cx=xs.reduce((a,c)=>a+c)/8,ty=Math.min(...ys)-4,tw=g.measureText(b.name).width+10;
+  g.fillStyle='#ffd84d';g.fillRect(cx-tw/2,ty-16,tw,17);g.fillStyle='#111';g.fillText(b.name,cx-tw/2+5,ty-3);}
+}
+// ---------- 3D view ----------
+const cv=$('c'),gl=cv.getContext('webgl',{antialias:true});
+const VS=`attribute vec3 p;attribute vec3 c;uniform mat4 m;uniform float ps;varying vec3 v;
+void main(){gl_Position=m*vec4(p,1.);gl_PointSize=clamp(ps/gl_Position.w,1.5,14.);v=c;}`;
+const FS=`precision mediump float;varying vec3 v;void main(){gl_FragColor=vec4(v,1.);}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);return o;}
+const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);gl.useProgram(pr);
+const aP=gl.getAttribLocation(pr,'p'),aC=gl.getAttribLocation(pr,'c'),uM=gl.getUniformLocation(pr,'m'),uS=gl.getUniformLocation(pr,'ps');
+const bufP=gl.createBuffer(),bufC=gl.createBuffer(),bufPathP=gl.createBuffer(),bufPathC=gl.createBuffer(),bufBoxP=gl.createBuffer(),bufBoxC=gl.createBuffer(),bufPickP=gl.createBuffer(),bufPickC=gl.createBuffer(),bufRobP=gl.createBuffer(),bufRobC=gl.createBuffer(),bufNavP=gl.createBuffer(),bufNavC=gl.createBuffer();
+let N=0,pathN=0,boxN=0,pickN=0,cam={yaw:-1.0,pitch:0.7,dist:6,t:[0,0,0]},fitted=false,version=null,lastPosArr=null,MVP=null;
+let nav=null,navN=0,goalN=0,goal={pos:null,h:0,fixed:false,blocked:false,sent:false};const PICK=new URLSearchParams(location.search).has('pick');const bufGoalP=gl.createBuffer(),bufGoalC=gl.createBuffer();let labels=[],picking=null,robN=0,floorZ=null;let BASE=0.606; // Jelly's base is 606 x 606 mm
+gl.enable(gl.DEPTH_TEST);gl.clearColor(0.05,0.06,0.07,1);
+function persp(f,a,n,r){const t=1/Math.tan(f/2);return[t/a,0,0,0, 0,t,0,0, 0,0,(r+n)/(n-r),-1, 0,0,2*r*n/(n-r),0];}
+function sub(a,b){return[a[0]-b[0],a[1]-b[1],a[2]-b[2]];}
+function cross(a,b){return[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function norm(a){const l=Math.hypot(...a)||1;return[a[0]/l,a[1]/l,a[2]/l];}
+function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+function look(e,t,u){const z=norm(sub(e,t)),x=norm(cross(u,z)),y=cross(z,x);
+ return[x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0, -dot(x,e),-dot(y,e),-dot(z,e),1];}
+function mul(a,b){const o=new Array(16);for(let i=0;i<4;i++)for(let j=0;j<4;j++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+j]*b[i*4+k];o[i*4+j]=s;}return o;}
+function eye(){const cp=Math.cos(cam.pitch);return[cam.t[0]+cam.dist*cp*Math.cos(cam.yaw),cam.t[1]+cam.dist*cp*Math.sin(cam.yaw),cam.t[2]+cam.dist*Math.sin(cam.pitch)];}
+function screen(p){const m=MVP,w=m[3]*p[0]+m[7]*p[1]+m[11]*p[2]+m[15];if(w<=0.01)return null;
+ return[(( m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12])/w*0.5+0.5)*cv.clientWidth,(1-((m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13])/w*0.5+0.5))*cv.clientHeight,w];}
+function bind(bp,bc){gl.bindBuffer(gl.ARRAY_BUFFER,bp);gl.enableVertexAttribArray(aP);gl.vertexAttribPointer(aP,3,gl.FLOAT,false,0,0);
+ gl.bindBuffer(gl.ARRAY_BUFFER,bc);gl.enableVertexAttribArray(aC);gl.vertexAttribPointer(aC,3,gl.UNSIGNED_BYTE,true,0,0);}
+function draw(){
+ const w=cv.clientWidth*devicePixelRatio,h=cv.clientHeight*devicePixelRatio;
+ if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
+ gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+ const fov=0.9,up=Math.abs(cam.pitch)>1.5?[Math.cos(cam.yaw+Math.PI),Math.sin(cam.yaw+Math.PI),0]:[0,0,1];
+ MVP=mul(persp(fov,w/h,0.05,200),look(eye(),cam.t,up));
+ gl.uniformMatrix4fv(uM,false,new Float32Array(MVP));
+ const f=h/(2*Math.tan(fov/2));
+ if(N){gl.uniform1f(uS,$('ps').value/1000*f);bind(bufP,bufC);gl.drawArrays(gl.POINTS,0,N);}
+ if(pathN){gl.uniform1f(uS,0.035*f);bind(bufPathP,bufPathC);gl.drawArrays(gl.POINTS,0,pathN);}
+ if(boxN){bind(bufBoxP,bufBoxC);gl.drawArrays(gl.LINES,0,boxN);}
+ if(navN){gl.uniform1f(uS,0.07*f);gl.disable(gl.DEPTH_TEST);bind(bufNavP,bufNavC);gl.drawArrays(gl.POINTS,0,navN);gl.enable(gl.DEPTH_TEST);}
+ if(robN){gl.uniform1f(uS,0.035*f);gl.disable(gl.DEPTH_TEST);bind(bufRobP,bufRobC);gl.drawArrays(gl.POINTS,0,robN);gl.enable(gl.DEPTH_TEST);}
+ if(goalN){gl.uniform1f(uS,0.05*f);gl.disable(gl.DEPTH_TEST);bind(bufGoalP,bufGoalC);gl.drawArrays(gl.POINTS,0,goalN);gl.enable(gl.DEPTH_TEST);}
+ if(pickN){gl.uniform1f(uS,0.06*f);gl.disable(gl.DEPTH_TEST);bind(bufPickP,bufPickC);gl.drawArrays(gl.POINTS,0,pickN);gl.enable(gl.DEPTH_TEST);}
+ // name tags
+ const tags=$('tags');while(tags.children.length<labels.length){const d=document.createElement('div');d.className='tag';tags.appendChild(d);}
+ while(tags.children.length>labels.length)tags.lastChild.remove();
+ labels.forEach((b,i)=>{const s=screen([(b.min[0]+b.max[0])/2,(b.min[1]+b.max[1])/2,b.max[2]]),d=tags.children[i];
+  if(!s){d.style.display='none';return;}d.style.display='block';d.textContent=b.name;d.style.left=s[0]+'px';d.style.top=(s[1]-4)+'px';});
+ requestAnimationFrame(draw);
+}
+function fit(pos){const n=pos.length/3,step=Math.max(1,Math.floor(n/4000)),xs=[],ys=[],zs=[];
+ for(let i=0;i<n;i+=step){xs.push(pos[i*3]);ys.push(pos[i*3+1]);zs.push(pos[i*3+2]);}
+ const q=(a,p)=>{a.sort((x,y)=>x-y);return a[Math.floor(p*(a.length-1))];};
+ cam.t=[q(xs,.5),q(ys,.5),q(zs,.5)];cam.dist=Math.max(2,1.3*Math.max(q(xs,.97)-q(xs,.03),q(ys,.97)-q(ys,.03)));}
+async function loadCloud(){
+ const b=await (await fetch('cloud.bin?_='+Date.now())).arrayBuffer();const n=Math.floor(b.byteLength/15);if(!n)return;
+ const pos=new Float32Array(b,0,n*3),col=new Uint8Array(b,n*12,n*3);
+ gl.bindBuffer(gl.ARRAY_BUFFER,bufP);gl.bufferData(gl.ARRAY_BUFFER,pos,gl.DYNAMIC_DRAW);
+ gl.bindBuffer(gl.ARRAY_BUFFER,bufC);gl.bufferData(gl.ARRAY_BUFFER,col,gl.DYNAMIC_DRAW);
+ {const st=Math.max(1,Math.floor(n/20000)),zs=[];for(let i=0;i<n;i+=st)zs.push(pos[i*3+2]);zs.sort((a,b)=>a-b);floorZ=zs[Math.floor(zs.length*0.02)];}
+ N=n;lastPosArr=pos;$('npts').textContent=n.toLocaleString();if(!fitted){fit(pos);fitted=true;}
+}
+function fill(bp,bc,pts,rgb){const P=new Float32Array(pts.length*3),C=new Uint8Array(pts.length*3);
+ pts.forEach((p,i)=>{P.set(p,i*3);C.set(typeof rgb==='function'?rgb(i):rgb,i*3);});
+ gl.bindBuffer(gl.ARRAY_BUFFER,bp);gl.bufferData(gl.ARRAY_BUFFER,P,gl.DYNAMIC_DRAW);
+ gl.bindBuffer(gl.ARRAY_BUFFER,bc);gl.bufferData(gl.ARRAY_BUFFER,C,gl.DYNAMIC_DRAW);return pts.length;}
+function setPath(path,pos){const pts=(path||[]).slice();if(pos)pts.push(pos);
+ pathN=pts.length?fill(bufPathP,bufPathC,pts,i=>(pos&&i===pts.length-1)?[80,255,80]:[255,60,60]):0;}
+function dots(a,b,step,out,cols,rgb){const n=Math.max(1,Math.ceil(Math.hypot(b[0]-a[0],b[1]-a[1])/step));for(let i=0;i<=n;i++){out.push([a[0]+(b[0]-a[0])*i/n,a[1]+(b[1]-a[1])*i/n,a[2]]);cols.push(rgb);}}
+// ---------- route to the goal (from plan.py's nav.json) ----------
+async function loadNav(){if(PICK){nav=null;return;}try{const r=await fetch('nav.json?_='+Date.now());nav=r.ok?await r.json():null;}catch(e){nav=null;}if(nav&&nav.robot)BASE=nav.robot;if(!meta.T)showRoute(null);}
+function navCell(x,y){return[Math.floor((x-nav.origin[0])/nav.res),Math.floor((y-nav.origin[1])/nav.res)];}
+function navD(cx,cy){return(cx<0||cy<0||cx>=nav.w||cy>=nav.h)?-1:nav.dist[cy*nav.w+cx];}
+function routeFrom(x,y){ // follow the distance field downhill from the robot to the goal
+ let[cx,cy]=navCell(x,y),off=false;
+ if(navD(cx,cy)<0){let best=null,bd=1e9;for(let dy=-14;dy<=14;dy++)for(let dx=-14;dx<=14;dx++){const d=navD(cx+dx,cy+dy);if(d>=0&&dx*dx+dy*dy<bd){bd=dx*dx+dy*dy;best=[cx+dx,cy+dy];}}
+  if(!best)return null;[cx,cy]=best;off=true;}
+ const pts=[[x,y]],start=navD(cx,cy);let guard=0;
+ while(navD(cx,cy)>0&&guard++<4000){let b=null,bd=navD(cx,cy);
+  for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){const d=navD(cx+dx,cy+dy);if(d>=0&&d<bd){bd=d;b=[cx+dx,cy+dy];}}
+  if(!b)break;[cx,cy]=b;pts.push([nav.origin[0]+(cx+.5)*nav.res,nav.origin[1]+(cy+.5)*nav.res]);}
+ return{pts,remaining:start,off};
+}
+function showRoute(pts){
+ const z=(nav?nav.floor_z:(floorZ??0))+0.04,P=[],C=[];
+ if(!pts&&nav&&nav.example_route)pts=nav.example_route;
+ if(pts)for(let i=1;i<pts.length;i++)dots([pts[i-1][0],pts[i-1][1],z],[pts[i][0],pts[i][1],z],0.05,P,C,[0,220,255]);
+ if(nav){const[gx,gy]=nav.goal,s=0.18;[[1,1,-1,-1],[1,-1,-1,1]].forEach(([a,b,c,d])=>dots([gx+s*a,gy+s*b,z],[gx+s*c,gy+s*d,z],0.03,P,C,[255,80,220]));}
+ navN=P.length?fill(bufNavP,bufNavC,P,i=>C[i]):0;
+}
+function guideRobot(cx,cy,fx,fy){
+ const g=$('guide');if(!nav){g.style.display='none';return;}
+ const r=routeFrom(cx,cy);g.style.display='';
+ if(!r){showRoute(null);g.textContent='no route from here to '+nav.goal_name;g.style.color='#f88';return;}
+ showRoute(r.pts);g.style.color='#7fe7ff';
+ if(r.remaining<0.2&&!r.off){g.textContent='✓ ARRIVED at '+nav.goal_name;g.style.color='#6f6';return;}
+ // aim at the point about 0.5 m along the route
+ let acc=0,t=r.pts[r.pts.length-1];for(let i=1;i<r.pts.length;i++){acc+=Math.hypot(r.pts[i][0]-r.pts[i-1][0],r.pts[i][1]-r.pts[i-1][1]);if(acc>=0.5){t=r.pts[i];break;}}
+ const dx=t[0]-cx,dy=t[1]-cy,ang=Math.atan2(fx*dy-fy*dx,fx*dx+fy*dy)*180/Math.PI,a=Math.round(Math.abs(ang)/5)*5;
+ const step=Math.abs(ang)<20?'↑ FORWARD':(Math.abs(ang)>150?'↻ TURN AROUND':(ang>0?'↺ TURN LEFT '+a+'°':'↻ TURN RIGHT '+a+'°'));
+ g.textContent=(r.off?'off the planned floor · ':'')+step+' · '+r.remaining.toFixed(1)+' m to '+nav.goal_name;
+}
+// ---------- robot footprint + safety perimeter ----------
+function updateRobot(){
+ const T=meta.T,cl=$('clear');if(!T||!meta.pos||meta.state==='stopped'){robN=0;cl.style.display='none';return;}
+ if(meta.waiting_for_map){$('guide').style.display='none';robN=0;cl.style.display='';cl.textContent='NOT LOCALIZED YET: position shown is not real';cl.className='pill bad';return;}
+ // heading: the camera's forward and image-up directions both point robot-forward when it looks ahead and down
+ let fx=T[0]+T[2],fy=T[4]+T[6];const l=Math.hypot(fx,fy)||1;fx/=l;fy/=l;const lx=-fy,ly=fx;
+ const off=+$('camoff').value||0,cx=T[3]-fx*off,cy=T[7]-fy*off,z=(floorZ??(T[11]-1.4))+0.03;
+ const m=Math.max(0,+$('margin').value||0),hb=BASE/2,hs=hb+m;
+ const sq=h=>[[1,1],[1,-1],[-1,-1],[-1,1]].map(([a,b])=>[cx+fx*h*a+lx*h*b,cy+fy*h*a+ly*h*b,z]);
+ // anything standing inside the safety square (5 cm to 1.7 m above the floor)?
+ let hits=0;if(lastPosArr){const p=lastPosArr,st=Math.max(1,Math.ceil(N/400000));
+  for(let i=0;i<N;i+=st){const dx=p[i*3]-cx,dy=p[i*3+1]-cy,a=dx*fx+dy*fy,b=dx*lx+dy*ly;
+   if(a>-hs&&a<hs&&b>-hs&&b<hs){const hgt=p[i*3+2]-(z-0.03);if(hgt>0.05&&hgt<1.7)hits+=st;}}}
+ const blocked=hits>40,pts=[],cols=[];
+ const add=(c,rgb)=>{for(let i=0;i<4;i++)dots(c[i],c[(i+1)%4],0.025,pts,cols,rgb);};
+ add(sq(hb),[80,255,80]);add(sq(hs),blocked?[255,60,60]:[255,216,77]);
+ dots([cx,cy,z],[cx+fx*hs,cy+fy*hs,z],0.025,pts,cols,[80,255,80]); // heading line
+ robN=fill(bufRobP,bufRobC,pts,i=>cols[i]);
+ cl.style.display='';cl.textContent=blocked?'⚠ OBSTACLE INSIDE PERIMETER':'perimeter clear';cl.className='pill '+(blocked?'bad':'ok');
+ if($('follow').checked)cam.t=[cx,cy,z];
+ if(PICK){$('guide').style.display='none';}else guideRobot(cx,cy,fx,fy);
+}
+$('robotview').onclick=()=>{$('follow').checked=true;cam.pitch=1.57;cam.yaw=Math.PI;cam.dist=5;updateRobot();};
+$('margin').oninput=updateRobot;$('camoff').oninput=updateRobot;
+// ---------- labels ----------
+function rebuildBoxes(){const pts=[];for(const b of labels){const c=boxCorners(b);for(const[a,d]of EDGES){pts.push(c[a],c[d]);}}
+ boxN=pts.length?fill(bufBoxP,bufBoxC,pts,[255,216,77]):0;
+ const list=$('list');list.innerHTML=labels.length?'':'<div style="color:#9aa">none yet</div>';
+ labels.forEach((b,i)=>{const r=document.createElement('div');r.className='row';
+  const n=document.createElement('span');n.className='n';n.textContent=b.name;n.onclick=()=>{cam.t=[(b.min[0]+b.max[0])/2,(b.min[1]+b.max[1])/2,(b.min[2]+b.max[2])/2];};
+  const x=document.createElement('span');x.className='x';x.textContent='✕';x.title='delete';x.onclick=()=>{if(confirm('Delete label "'+b.name+'"?')){labels.splice(i,1);rebuildBoxes();saveLabels();}};
+  r.append(n,x);list.appendChild(r);});drawOverlay();}
+async function loadLabels(){try{const r=await fetch('labels.json?_='+Date.now());if(r.ok){labels=(await r.json()).labels||[];rebuildBoxes();}else rebuildBoxes();}catch(e){rebuildBoxes();}}
+async function saveLabels(){try{const r=await fetch('labels.json',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({labels})});
+  if(!r.ok)throw 0;}catch(e){alert('Could not save labels here (this view is read-only). Open the map with ./label.sh <scan-name> to edit labels.');}}
+function pickPoint(mx,my){if(!lastPosArr||!MVP)return null;const m=MVP,W=cv.clientWidth,H=cv.clientHeight,pos=lastPosArr;let best=-1,bd=14*14,bw=1e9;
+ for(let i=0;i<N;i++){const x=pos[i*3],y=pos[i*3+1],z=pos[i*3+2],w=m[3]*x+m[7]*y+m[11]*z+m[15];if(w<=0.05)continue;
+  const sx=((m[0]*x+m[4]*y+m[8]*z+m[12])/w*0.5+0.5)*W-mx,sy=(1-((m[1]*x+m[5]*y+m[9]*z+m[13])/w*0.5+0.5))*H-my,d=sx*sx+sy*sy;
+  if(d<36?(w<bw||bd>=36):(bd>=36&&d<bd)){best=i;bd=d;bw=w;}}
+ return best<0?null:[pos[best*3],pos[best*3+1],pos[best*3+2]];}
+function setPicking(p){picking=p;cv.classList.toggle('pick',!!p);$('picking').style.display=p?'block':'none';
+ if(p){$('pickmsg').textContent='“'+p.name+'”: click points on it ('+p.pts.length+' so far)';pickN=p.pts.length?fill(bufPickP,bufPickC,p.pts,[255,80,220]):0;}else pickN=0;}
+$('add').onclick=()=>{const name=(prompt('Name of the object (e.g. couch, plant, door):')||'').trim();if(name)setPicking({name,pts:[]});};
+$('cancel').onclick=()=>setPicking(null);
+$('done').onclick=()=>{const p=picking;if(!p||!p.pts.length){setPicking(null);return;}
+ const pad=p.pts.length===1?0.2:0.05,mn=[0,1,2].map(k=>Math.min(...p.pts.map(q=>q[k]))-pad),mx=[0,1,2].map(k=>Math.max(...p.pts.map(q=>q[k]))+pad);
+ labels.push({name:p.name,min:mn.map(v=>+v.toFixed(3)),max:mx.map(v=>+v.toFixed(3))});setPicking(null);rebuildBoxes();saveLabels();};
+// ---------- pick a target pose (opened by goto.sh as viewer.html?pick=1) ----------
+let pnav=null;const pickFloor=()=>pnav?pnav.floor_z:(floorZ??0);
+function floorPoint(mx,my){ // where the mouse ray meets the floor
+ const fz=pickFloor(),e=eye(),fov=0.9,up=Math.abs(cam.pitch)>1.5?[Math.cos(cam.yaw+Math.PI),Math.sin(cam.yaw+Math.PI),0]:[0,0,1];
+ const z=norm(sub(e,cam.t)),x=norm(cross(up,z)),y=cross(z,x),W=cv.clientWidth,H=cv.clientHeight,t=Math.tan(fov/2);
+ const nx=(mx/W*2-1)*t*W/H,ny=(1-my/H*2)*t,d=[-z[0]+x[0]*nx+y[0]*ny,-z[1]+x[1]*nx+y[1]*ny,-z[2]+x[2]*nx+y[2]*ny];
+ if(Math.abs(d[2])<1e-6)return null;const k=(fz-e[2])/d[2];return k>0?[e[0]+d[0]*k,e[1]+d[1]*k]:null;}
+function goalBlocked(){ // would the base overlap something in the map at this pose? (3 cm spare, 5 cm to 1.7 m above the floor)
+ if(!goal.pos)return false;const fz=pickFloor(),[gx,gy]=goal.pos,fx=Math.cos(goal.h),fy=Math.sin(goal.h),hb=BASE/2+0.03;let hits=0;
+ if(pnav&&pnav.cells){const n=pnav,r=Math.ceil(hb*1.5/n.res)+1,cx=Math.floor((gx-n.origin[0])/n.res),cy=Math.floor((gy-n.origin[1])/n.res);
+  for(let yy=Math.max(0,cy-r);yy<=Math.min(n.h-1,cy+r);yy++)for(let xx=Math.max(0,cx-r);xx<=Math.min(n.w-1,cx+r);xx++){if(n.cells[yy*n.w+xx]!=='#')continue;
+   const dx=n.origin[0]+(xx+.5)*n.res-gx,dy=n.origin[1]+(yy+.5)*n.res-gy;if(Math.abs(dx*fx+dy*fy)<hb&&Math.abs(-dx*fy+dy*fx)<hb)return true;}
+  return false;}
+ if(!lastPosArr)return false;const p=lastPosArr;
+ for(let i=0;i<N;i++){const dx=p[i*3]-gx,dy=p[i*3+1]-gy;if(Math.abs(dx)>0.5||Math.abs(dy)>0.5)continue;const a=dx*fx+dy*fy,b=-dx*fy+dy*fx,hg=p[i*3+2]-fz;if(a>-hb&&a<hb&&b>-hb&&b<hb&&hg>0.05&&hg<1.7)hits++;}
+ return hits>40;}
+function drawGoal(){
+ const g=goal,msg=$('goalmsg'),go=$('goalgo');if(!PICK)return;
+ if(!g.pos){goalN=0;msg.textContent='Click the spot on the floor where the centre of the robot should stop.';go.disabled=true;return;}
+ const z=pickFloor()+0.05,[gx,gy]=g.pos,fx=Math.cos(g.h),fy=Math.sin(g.h),lx=-fy,ly=fx,hb=BASE/2,P=[],C=[];
+ const col=!g.fixed?[255,216,77]:(g.blocked?[255,60,60]:[80,255,120]),c=[[1,1],[1,-1],[-1,-1],[-1,1]].map(([a,b])=>[gx+fx*hb*a+lx*hb*b,gy+fy*hb*a+ly*hb*b,z]);
+ for(let i=0;i<4;i++)dots(c[i],c[(i+1)%4],0.02,P,C,col);
+ const tip=[gx+fx*0.55,gy+fy*0.55,z];dots([gx,gy,z],tip,0.02,P,C,col); // arrow = the way the robot will face
+ [[-0.12,0.08],[-0.12,-0.08]].forEach(([a,b])=>dots(tip,[tip[0]+fx*a+lx*b,tip[1]+fy*a+ly*b,z],0.02,P,C,col));
+ goalN=fill(bufGoalP,bufGoalC,P,i=>C[i]);
+ const pose='x '+gx.toFixed(2)+', y '+gy.toFixed(2)+', facing '+Math.round(g.h*180/Math.PI)+'°';
+ if(g.sent){msg.textContent='Sent ('+pose+'). Go back to the terminal: the robot will start once it knows where it is. You can close this tab.';go.disabled=true;}
+ else if(!g.fixed){msg.textContent='Now move the mouse to point the arrow the way the robot should face, and click.';go.disabled=true;}
+ else if(g.blocked){msg.textContent='The robot would overlap something in the map there ('+pose+'). Click a new spot.';go.disabled=true;}
+ else{msg.textContent='Target: '+pose+'. Press Go here, or click a new spot to change it.';go.disabled=false;}}
+function goalClick(mx,my){const p=floorPoint(mx,my);if(!p||goal.sent)return;
+ if(!goal.pos||goal.fixed)goal={pos:p,h:goal.h,fixed:false,blocked:false,sent:false};
+ else{if(Math.hypot(p[0]-goal.pos[0],p[1]-goal.pos[1])>0.03)goal.h=Math.atan2(p[1]-goal.pos[1],p[0]-goal.pos[0]);goal.fixed=true;goal.blocked=goalBlocked();}
+ drawGoal();}
+function goalHover(mx,my){if(!goal.pos||goal.fixed||goal.sent)return;const p=floorPoint(mx,my);if(p&&Math.hypot(p[0]-goal.pos[0],p[1]-goal.pos[1])>0.03){goal.h=Math.atan2(p[1]-goal.pos[1],p[0]-goal.pos[0]);drawGoal();}}
+$('goalreset').onclick=()=>{goal={pos:null,h:0,fixed:false,blocked:false,sent:false};drawGoal();};
+$('goalgo').onclick=async()=>{try{const r=await fetch('goal.json',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x:goal.pos[0],y:goal.pos[1],heading_deg:goal.h*180/Math.PI})});
+  if(!r.ok)throw 0;goal.sent=true;drawGoal();}catch(e){alert('Could not send the target. Is ./goto.sh still running in the terminal?');}};
+if(PICK){fetch('nav.json?_='+Date.now()).then(r=>r.ok?r.json():null).then(j=>{pnav=j;if(j&&j.robot)BASE=j.robot;}).catch(()=>{});$('goalbox').style.display='';$('add').style.display='none';cam.pitch=1.57;drawGoal();}
+{const c=new URLSearchParams(location.search).get('camoff');if(c&&isFinite(+c))$('camoff').value=c;} // localize.sh passes the measured camera offset
+// ---------- status polling ----------
+async function poll(){
+ try{const s=await (await fetch('meta.json?_='+Date.now())).json();
+  if(PICK){try{const L=await (await fetch('live_meta.json?_='+Date.now())).json();if(L&&L.T&&L.state==='OK'&&!L.waiting_for_map){s.T=L.T;s.pos=L.pos;}}catch(e){}}
+  meta=s;
+  const el=$('state');el.textContent=s.state||'map';
+  if(s.too_fast&&s.state==='OK')el.textContent='SLOW DOWN';if(s.waiting_for_map)el.textContent='LOOK AT A SCANNED AREA';el.className='pill '+(s.waiting_for_map?'search':s.too_fast?'bad':s.state==='OK'?'ok':s.state==='SEARCHING'?'search':s.state==='UNAVAILABLE'?'bad':'idle');
+  $('live').textContent=s.elapsed!=null?('t '+s.elapsed+'s · '+(s.fps??'')+' fps'+(s.memory?' · map memory: '+s.memory:'')+(s.loop_closures?' · '+s.loop_closures+' loop closures':'')+(s.too_fast?' · ⚠ TOO FAST, mapping paused':'')+(s.pos?' · pos '+s.pos.map(x=>x.toFixed(2)).join(', '):'')):(s.note||'');
+  setPath(s.path,s.pos);if(s.pos&&$('follow').checked)cam.t=s.pos.slice();drawOverlay();updateRobot();
+  if(s.version!==version){version=s.version;await loadCloud();}
+ }catch(e){}
+ setTimeout(poll,s_fast()?400:1000);
+}
+function s_fast(){return meta&&meta.elapsed!=null;}
+// ---------- mouse ----------
+let drag=null;
+cv.addEventListener('mousedown',e=>{drag={x:e.clientX,y:e.clientY,x0:e.clientX,y0:e.clientY,pan:e.shiftKey||e.button===2};});
+addEventListener('mouseup',e=>{const click=drag&&e.target===cv&&Math.hypot(e.clientX-drag.x0,e.clientY-drag.y0)<4;
+ if(click&&picking){const p=pickPoint(e.clientX,e.clientY);if(p){picking.pts.push(p);setPicking(picking);}}
+ else if(click&&PICK&&e.button===0)goalClick(e.clientX,e.clientY);drag=null;});
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+addEventListener('mousemove',e=>{if(!drag){if(PICK&&e.target===cv)goalHover(e.clientX,e.clientY);return;}const dx=e.clientX-drag.x,dy=e.clientY-drag.y;drag.x=e.clientX;drag.y=e.clientY;
+ if(drag.pan){const k=cam.dist*0.0015,r=[-Math.sin(cam.yaw),Math.cos(cam.yaw),0];
+  cam.t[0]-=r[0]*dx*k;cam.t[1]-=r[1]*dx*k;cam.t[0]+=Math.cos(cam.yaw)*dy*k*Math.sin(cam.pitch);cam.t[1]+=Math.sin(cam.yaw)*dy*k*Math.sin(cam.pitch);cam.t[2]+=dy*k*Math.cos(cam.pitch);}
+ else{cam.yaw-=dx*0.006;cam.pitch=Math.max(-1.55,Math.min(1.57,cam.pitch+dy*0.006));}});
+cv.addEventListener('wheel',e=>{e.preventDefault();cam.dist=Math.max(0.3,Math.min(80,cam.dist*Math.exp(e.deltaY*0.0012)));},{passive:false});
+$('top').onclick=()=>{cam.pitch=1.57;};$('side').onclick=()=>{cam.pitch=0.6;};$('fit').onclick=()=>{if(lastPosArr)fit(lastPosArr);};
+draw();poll();loadLabels();loadNav();setInterval(()=>{if(!picking)loadLabels();loadNav();},5000);
+</script></body></html>

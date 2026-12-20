@@ -116,3 +116,7 @@ Scans are written to `scans/<name>/`, which is not in git: they hold images of t
 - The robot's position reaches the driver about 3 times a second over Wi-Fi.
 - Stopping accuracy has been checked on a handful of runs only (within about 3 cm of the picked spot by the robot's own position estimate, not measured on the floor).
 - Wheel control goes through the control panel's Jog channel, which is not a documented Almond API and may change.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

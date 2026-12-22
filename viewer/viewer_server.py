@@ -14,7 +14,11 @@ class H(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] != "/live_meta.json": return super().do_GET()
         try:   # the running localization session's position, if there is one (so the picker can show the robot)
-            with urllib.request.urlopen("http://127.0.0.1:8088/meta.json", timeout=1) as r: body = r.read()
+            body = b"{}"
+            for port in (8089, 8088):   # the picture-matching feed if it is running, else the robot's own
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/meta.json", timeout=1) as r: body = r.read(); break
+                except Exception: pass
         except Exception: body = b"{}"
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
     def do_POST(self):

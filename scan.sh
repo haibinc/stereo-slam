@@ -31,7 +31,7 @@ case "$BUSY" in *'"running":true'*)
   if [ "$OVERHEAD" != "False" ]; then echo "An Axol operation is running and uses the overhead camera. Stop it, or turn off the overhead camera's Stream in Settings > Cameras and restart it."; exit 1; fi
   echo "    Teleoperation is running without the overhead camera - scanning alongside it."
   echo "    Camera-on-robot mode: ignoring anything nearer than 1.2 m (the robot's own arms and base)."
-  EXTRA="--min-depth 1.2 --carve 0.5";;
+  EXTRA="$EXTRA --min-depth 1.2 --carve 0.5";;
 esac
 if ssh "${SSH_OPTS[@]}" $ROBOT "pgrep -f '[l]ive_capture.py|[z]ed_slam.py' >/dev/null"; then echo "A capture is already running on the robot. Stop it first: ssh $ROBOT 'pkill -INT -f live_capture.py'"; exit 1; fi
 if ssh "${SSH_OPTS[@]}" $ROBOT "test -e ~/$RUN/map.ply"; then echo "A scan named '$NAME' already exists on the robot. Pick another name."; exit 1; fi
@@ -61,7 +61,7 @@ TTY=-tt; [ -t 0 ] || TTY=-T
 ssh $TTY "${SSH_OPTS[@]}" -o ExitOnForwardFailure=yes -L 8088:127.0.0.1:8088 $ROBOT "
   cd ~/$RUN/live
   python3 -m http.server 8088 --bind 127.0.0.1 >/dev/null 2>&1 &
-  python3 ~/live_capture.py --name '$NAME' --duration $DURATION $EXTRA 2>&1 | (trap '' INT; exec grep --line-buffered -E '^\[live\]|Traceback|rror')
+  python3 ~/live_capture.py --name '$NAME' --duration $DURATION --keyframes 150 $EXTRA 2>&1 | (trap '' INT; exec grep --line-buffered -E '^\[live\]|Traceback|rror')
   pkill -f '[h]ttp.server 8088'
 "
 trap - INT
@@ -70,6 +70,7 @@ echo "==> Copying the result to the Mac..."
 OUT="$PROJ/scans/$NAME"; mkdir -p "$OUT"
 scp -q "${SSH_OPTS[@]}" $ROBOT:~/$RUN/map.ply $ROBOT:~/$RUN/run.json "$OUT/" 2>/dev/null
 scp -q "${SSH_OPTS[@]}" $ROBOT:~/$RUN/live/cloud.bin $ROBOT:~/$RUN/live/meta.json "$OUT/" 2>/dev/null
+scp -q -r "${SSH_OPTS[@]}" $ROBOT:~/$RUN/keyframes "$OUT/" 2>/dev/null   # camera pictures with positions: used by label.sh and the localization status page
 cp "$PROJ/viewer/viewer.html" "$OUT/"
 if [ ! -s "$OUT/map.ply" ]; then echo "No map came back. Look at the messages above; the recording (if any) is on the robot in ~/$RUN."; exit 1; fi
 cat "$OUT/run.json" 2>/dev/null | grep -E '"frames"|"tracked"|"seconds"|"points"'

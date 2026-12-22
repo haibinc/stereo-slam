@@ -26,7 +26,8 @@
  <label><input id="follow" type="checkbox"> follow camera</label>
  <button id="add">+ Add label</button>
  <button id="robotview">Robot top view</button>
- <span title="Extra clearance around Jelly's 0.61 m base on every side">safety margin <input id="margin" type="number" min="0" max="2" step="0.05" value="0.25" style="width:52px;background:#111;color:#eee;border:1px solid #444;border-radius:4px"> m</span>
+ <label title="Show a second square round the robot, the base plus the safety margin, that turns red when something in the saved map is inside it. It is only a drawing: it does not limit where the robot may go."><input id="perim" type="checkbox"> safety perimeter</label>
+ <span id="marginbox" title="Extra clearance around Jelly's 0.61 m base on every side">safety margin <input id="margin" type="number" min="0" max="2" step="0.05" value="0.25" style="width:52px;background:#111;color:#eee;border:1px solid #444;border-radius:4px"> m</span>
  <span title="How far the camera sits ahead of the centre of the base">camera ahead of base <input id="camoff" type="number" min="-1" max="1" step="0.005" value="0" style="width:52px;background:#111;color:#eee;border:1px solid #444;border-radius:4px"> m</span>
  <span id="clear" class="pill idle" style="display:none"></span>
  <span id="guide" class="pill" style="display:none;font-size:16px;color:#7fe7ff"></span>
@@ -38,8 +39,8 @@
  <button id="goalgo" disabled style="font-size:15px;padding:5px 18px">Go here</button> <button id="goalreset">Start over</button>
 </div>
 <div id="tags"></div>
-<div id="help">drag = rotate · shift+drag or right-drag = move · scroll = zoom · green dot = camera · red = path · green square = robot base · yellow square = safety perimeter (red if something is inside) · cyan line = route to the goal (pink ✕).
- To label: “+ Add label”, type a name, click a few points on the object (its corners/edges), then Done.</div>
+<div id="help">drag = rotate · shift+drag or right-drag = move · scroll = zoom · green dot = camera · red = path · green square = robot base · tick “safety perimeter” for a second square with the safety margin (red if something is inside) · cyan line = route to the goal (pink ✕).
+ To label: “+ Add label”, type a name, click the object's corners and its highest point, then Done. The box turns to fit the points you click.</div>
 <div id="pipwrap"><img id="pip" alt=""><canvas id="ov"></canvas></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -48,7 +49,14 @@ const pip=$('pip'),pipwrap=$('pipwrap'),ov=$('ov');let pipOn=true,meta={};
 pip.onload=()=>{pipwrap.style.display='block';drawOverlay();};pip.onerror=()=>{pipOn=false;pipwrap.style.display='none';};
 setInterval(()=>{if(pipOn)pip.src='frame.jpg?_='+Date.now();},400);
 pipwrap.onclick=()=>pipwrap.classList.toggle('big');
-function boxCorners(b){const[a,c]=[b.min,b.max],o=[];for(let i=0;i<8;i++)o.push([i&1?c[0]:a[0],i&2?c[1]:a[1],i&4?c[2]:a[2]]);return o;}
+function boxCorners(b){const[a,c]=[b.min,b.max],o=[];
+ if(b.poly&&b.poly.length===4){const q=[b.poly[0],b.poly[1],b.poly[3],b.poly[2]];for(let i=0;i<8;i++)o.push([q[i&3][0],q[i&3][1],i&4?c[2]:a[2]]);return o;} // a box turned to fit the object
+ for(let i=0;i<8;i++)o.push([i&1?c[0]:a[0],i&2?c[1]:a[1],i&4?c[2]:a[2]]);return o;}
+function tightRect(pts,pad){ // smallest rectangle at any angle round the clicked points (floor plan), as 4 corners
+ let best=null;for(let d=0;d<90;d++){const t=d*Math.PI/180,c=Math.cos(t),s=Math.sin(t);let u0=1e9,u1=-1e9,v0=1e9,v1=-1e9;
+  for(const q of pts){const u=q[0]*c+q[1]*s,v=-q[0]*s+q[1]*c;u0=Math.min(u0,u);u1=Math.max(u1,u);v0=Math.min(v0,v);v1=Math.max(v1,v);}
+  const A=(u1-u0+2*pad)*(v1-v0+2*pad);if(!best||A<best.A)best={A,c,s,u0:u0-pad,u1:u1+pad,v0:v0-pad,v1:v1+pad};}
+ const{c,s,u0,u1,v0,v1}=best;return[[u0,v0],[u1,v0],[u1,v1],[u0,v1]].map(([u,v])=>[+(u*c-v*s).toFixed(3),+(u*s+v*c).toFixed(3)]);}
 const EDGES=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
 function toPixel(p,T,k){ // world point -> pixel in the camera picture (camera frame: x forward, y left, z up)
  const d=[p[0]-T[3],p[1]-T[7],p[2]-T[11]];
@@ -180,15 +188,17 @@ function updateRobot(){
    if(a>-hs&&a<hs&&b>-hs&&b<hs){const hgt=p[i*3+2]-(z-0.03);if(hgt>0.05&&hgt<1.7)hits+=st;}}}
  const blocked=hits>40,pts=[],cols=[];
  const add=(c,rgb)=>{for(let i=0;i<4;i++)dots(c[i],c[(i+1)%4],0.025,pts,cols,rgb);};
- add(sq(hb),[80,255,80]);add(sq(hs),blocked?[255,60,60]:[255,216,77]);
- dots([cx,cy,z],[cx+fx*hs,cy+fy*hs,z],0.025,pts,cols,[80,255,80]); // heading line
+ const showP=$('perim').checked;$('marginbox').style.display=showP?'':'none';
+ add(sq(hb),[80,255,80]);if(showP)add(sq(hs),blocked?[255,60,60]:[255,216,77]);
+ dots([cx,cy,z],[cx+fx*(showP?hs:hb+0.15),cy+fy*(showP?hs:hb+0.15),z],0.025,pts,cols,[80,255,80]); // heading line
  robN=fill(bufRobP,bufRobC,pts,i=>cols[i]);
- cl.style.display='';cl.textContent=blocked?'⚠ OBSTACLE INSIDE PERIMETER':'perimeter clear';cl.className='pill '+(blocked?'bad':'ok');
+ cl.style.display=showP?'':'none';cl.textContent=blocked?'⚠ OBSTACLE INSIDE PERIMETER':'perimeter clear';cl.className='pill '+(blocked?'bad':'ok');
  if($('follow').checked)cam.t=[cx,cy,z];
  if(PICK){$('guide').style.display='none';}else guideRobot(cx,cy,fx,fy);
 }
 $('robotview').onclick=()=>{$('follow').checked=true;cam.pitch=1.57;cam.yaw=Math.PI;cam.dist=5;updateRobot();};
 $('margin').oninput=updateRobot;$('camoff').oninput=updateRobot;
+$('perim').checked=localStorage.getItem('perim')==='1';$('perim').onchange=()=>{localStorage.setItem('perim',$('perim').checked?'1':'0');updateRobot();};
 // ---------- labels ----------
 function rebuildBoxes(){const pts=[];for(const b of labels){const c=boxCorners(b);for(const[a,d]of EDGES){pts.push(c[a],c[d]);}}
  boxN=pts.length?fill(bufBoxP,bufBoxC,pts,[255,216,77]):0;
@@ -211,7 +221,9 @@ $('add').onclick=()=>{const name=(prompt('Name of the object (e.g. couch, plant,
 $('cancel').onclick=()=>setPicking(null);
 $('done').onclick=()=>{const p=picking;if(!p||!p.pts.length){setPicking(null);return;}
  const pad=p.pts.length===1?0.2:0.05,mn=[0,1,2].map(k=>Math.min(...p.pts.map(q=>q[k]))-pad),mx=[0,1,2].map(k=>Math.max(...p.pts.map(q=>q[k]))+pad);
- labels.push({name:p.name,min:mn.map(v=>+v.toFixed(3)),max:mx.map(v=>+v.toFixed(3))});setPicking(null);rebuildBoxes();saveLabels();};
+ const L={name:p.name,min:mn.map(v=>+v.toFixed(3)),max:mx.map(v=>+v.toFixed(3))};
+ if(p.pts.length>=3){L.poly=tightRect(p.pts,pad);L.min[0]=Math.min(...L.poly.map(q=>q[0]));L.min[1]=Math.min(...L.poly.map(q=>q[1]));L.max[0]=Math.max(...L.poly.map(q=>q[0]));L.max[1]=Math.max(...L.poly.map(q=>q[1]));}
+ labels.push(L);setPicking(null);rebuildBoxes();saveLabels();};
 // ---------- pick a target pose (opened by goto.sh as viewer.html?pick=1) ----------
 let pnav=null;const pickFloor=()=>pnav?pnav.floor_z:(floorZ??0);
 function floorPoint(mx,my){ // where the mouse ray meets the floor
@@ -219,8 +231,8 @@ function floorPoint(mx,my){ // where the mouse ray meets the floor
  const z=norm(sub(e,cam.t)),x=norm(cross(up,z)),y=cross(z,x),W=cv.clientWidth,H=cv.clientHeight,t=Math.tan(fov/2);
  const nx=(mx/W*2-1)*t*W/H,ny=(1-my/H*2)*t,d=[-z[0]+x[0]*nx+y[0]*ny,-z[1]+x[1]*nx+y[1]*ny,-z[2]+x[2]*nx+y[2]*ny];
  if(Math.abs(d[2])<1e-6)return null;const k=(fz-e[2])/d[2];return k>0?[e[0]+d[0]*k,e[1]+d[1]*k]:null;}
-function goalBlocked(){ // would the base overlap something in the map at this pose? (3 cm spare, 5 cm to 1.7 m above the floor)
- if(!goal.pos)return false;const fz=pickFloor(),[gx,gy]=goal.pos,fx=Math.cos(goal.h),fy=Math.sin(goal.h),hb=BASE/2+0.03;let hits=0;
+function goalBlocked(){ // would the base itself overlap something in the map at this pose? (no extra margin; 5 cm to 1.7 m above the floor)
+ if(!goal.pos)return false;const fz=pickFloor(),[gx,gy]=goal.pos,fx=Math.cos(goal.h),fy=Math.sin(goal.h),hb=BASE/2;let hits=0;
  if(pnav&&pnav.cells){const n=pnav,r=Math.ceil(hb*1.5/n.res)+1,cx=Math.floor((gx-n.origin[0])/n.res),cy=Math.floor((gy-n.origin[1])/n.res);
   for(let yy=Math.max(0,cy-r);yy<=Math.min(n.h-1,cy+r);yy++)for(let xx=Math.max(0,cx-r);xx<=Math.min(n.w-1,cx+r);xx++){if(n.cells[yy*n.w+xx]!=='#')continue;
    const dx=n.origin[0]+(xx+.5)*n.res-gx,dy=n.origin[1]+(yy+.5)*n.res-gy;if(Math.abs(dx*fx+dy*fy)<hb&&Math.abs(-dx*fy+dy*fx)<hb)return true;}

@@ -52,6 +52,90 @@ def write_cloud(fpc, path: Path, max_points: int, walked=None, carve: float = 0.
     os.replace(tmp, path)
     return len(v)
 
+OBS_RES = 0.05
+
+def _odd_looking(img, low, blk):
+    """Per pixel: how unlike the nearby floor it looks, in units of the floor's own variation (numpy only).
+    img HxWx3 (B, G, R), low = pixels that depth puts at floor level. The floor's look is the median of each blk x blk block."""
+    B, G, Rr = (img[..., i].astype(np.float32) for i in range(3))
+    F = np.stack([(B + G + Rr) / 3, Rr - G, (Rr + G) / 2 - B], -1)                      # brightness, red-green, yellow-blue
+    Fp = np.pad(F, ((1, 1), (1, 1), (0, 0)), mode="edge"); H, W = low.shape
+    F = sum(Fp[i:i + H, j:j + W] for i in range(3) for j in range(3)) / 9               # 3x3 blur: hides wood grain and plank seams
+    gh, gw = H // blk, W // blk
+    Fb = F[:gh * blk, :gw * blk].reshape(gh, blk, gw, blk, 3).transpose(0, 2, 1, 3, 4).reshape(gh, gw, blk * blk, 3)
+    Lb = low[:gh * blk, :gw * blk].reshape(gh, blk, gw, blk).transpose(0, 2, 1, 3).reshape(gh, gw, blk * blk)
+    with np.errstate(all="ignore"):
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore"); med = np.nanmedian(np.where(Lb[..., None], Fb, np.nan), axis=2)
+            med[Lb.sum(2) < blk * blk * 0.15] = np.nan; g = np.nanmedian(med.reshape(-1, 3), axis=0)
+    if not np.isfinite(g).all(): return None
+    med = np.where(np.isnan(med), g, med)
+    pad = np.pad(med, ((1, 1), (1, 1), (0, 0)), mode="edge"); med = sum(pad[i:i + gh, j:j + gw] for i in range(3) for j in range(3)) / 9
+    full = np.pad(np.repeat(np.repeat(med, blk, 0), blk, 1), ((0, H - gh * blk), (0, W - gw * blk), (0, 0)), mode="edge")
+    dev = np.abs(F - full); mad = np.median(dev[low], axis=0) * 1.4826
+    return np.max(dev / np.maximum(mad, [6, 2.5, 2.5]), -1)
+
+
+def find_obstacles(P, R, state, args, img=None):
+    """What stands on the floor round the camera, from one depth picture (and, for small things, the colour picture).
+    P: HxWx3 points in the camera's axes (x forward, y left, z up), R: world-from-camera rotation, img: HxWx3+ picture of the
+    same pixels or None. Works in a level frame centred on the camera: f = metres ahead along the robot's heading,
+    l = metres to the left. Needs no map and no localization. Two cues:
+      height: points more than --obstacle-height above the floor plane fitted to this picture;
+      look:   points at floor level that do not look like the floor round them (cables, thin legs, flat or small things).
+    Returns {"ok", "res", "cells": [[i, j], ...] (cell centre = (i + 0.5) * res ahead, (j + 0.5) * res left),
+             "small": the cells found by look only, "floor": camera height}."""
+    ok = np.isfinite(P).all(-1)
+    if ok.sum() < 2000: return {"ok": False, "why": "no depth"}
+    W = np.where(ok[..., None], P, 0.0).astype(np.float64) @ R.T                         # level axes, still centred on the camera
+    h = R[:2, 0] + R[:2, 2]; h = h / (np.linalg.norm(h) or 1.0)
+    f = W[..., 0] * h[0] + W[..., 1] * h[1]; l = -W[..., 0] * h[1] + W[..., 1] * h[0]; z = W[..., 2]
+    # the floor: the strongest 2 cm layer below the camera, then a plane fitted to it (the camera's idea of "level" is ~1 deg off)
+    hist, edges = np.histogram(z[ok], bins=90, range=(-2.2, -0.4)); k = int(hist.argmax())
+    if hist[k] < 0.03 * ok.sum():
+        if "plane" not in state: return {"ok": False, "why": "floor not found"}
+        c = state["plane"]
+    else:
+        z0 = edges[k] + 0.01; m = ok & (np.abs(z - z0) < 0.06); c = None
+        for _ in range(3):
+            if m.sum() < 500: break
+            sub = np.flatnonzero(m)[:: max(1, int(m.sum()) // 20000)]
+            c, *_ = np.linalg.lstsq(np.c_[f.flat[sub], l.flat[sub], np.ones(len(sub))], z.flat[sub], rcond=None)
+            m = ok & (np.abs(z - (c[0] * f + c[1] * l + c[2])) < 0.025)
+        if c is None or abs(c[0]) > 0.1 or abs(c[1]) > 0.1: c = state.get("plane")
+        if c is None: return {"ok": False, "why": "floor not found"}
+        state["plane"] = c if "plane" not in state else 0.7 * np.asarray(state["plane"]) + 0.3 * np.asarray(c)
+        c = state["plane"]
+    up = z - (c[0] * f + c[1] * l + c[2])
+    # the robot's own body: the base under the camera, and the arms beside it
+    # (the arms overhang the base's sides, but high up: low things beside the base are still seen)
+    body = ((f < args.body_front) & (np.abs(l) < args.body_half)) | ((f < args.body_front) & (np.abs(l) < args.body_half + 0.14) & (up > 0.25))
+    area = ok & (f > -0.6) & (f < 2.5) & (np.abs(l) < 1.5) & ~body
+    def cells_of(mask, least):
+        ij = np.floor(np.stack([f[mask], l[mask]], 1) / OBS_RES).astype(int)
+        if len(ij) == 0: return set()
+        cc, n = np.unique(ij, axis=0, return_counts=True); return {(int(a), int(b)) for (a, b), k_ in zip(cc, n) if k_ >= least}
+    scale = (P.shape[1] / 480.0) ** 2                                                    # pixels per cell grow with the picture's size
+    tall = cells_of(area & (up > args.obstacle_height) & (up < 1.7), max(4, int(6 * scale)))   # a few stray depth pixels are not an obstacle
+    # overhangs: cells where nothing is lower than --overhang-height (a table top sticking out past its legs). They stay in
+    # "cells"; "over" lists them so a low base can choose to pass under. The 10th-percentile height is used, not the lowest
+    # point, because depth smears a few points down from an edge.
+    over = set(); oh = getattr(args, "overhang_height", 0) or 0
+    if oh > 0 and tall:
+        mk = area & (up > args.obstacle_height) & (up < 1.7); ij = np.floor(np.stack([f[mk], l[mk]], 1) / OBS_RES).astype(np.int64); u = up[mk]
+        key = ij[:, 0] * 100000 + ij[:, 1]; order = np.lexsort((u, key)); key = key[order]; u = u[order]
+        starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]]); counts = np.diff(np.r_[starts, len(key)]); lowq = u[starts + (counts * 0.1).astype(int)]
+        ij = ij[order][starts]; over = {(int(a), int(b)) for (a, b), q in zip(ij, lowq) if q > oh} & tall
+    small = set()
+    if img is not None and not args.no_look:
+        low = area & (up <= args.obstacle_height) & (up > -0.04) & (f > 0.05)
+        if low.sum() > 2000:
+            score = _odd_looking(img[..., :3], low, max(8, P.shape[1] // 24))
+            if score is not None: small = cells_of(low & (score > args.look_threshold), max(6, int(6 * scale))) - tall
+    return {"ok": True, "res": OBS_RES, "cells": sorted(tall | small), "small": sorted(small), "over": sorted(over), "floor": round(float(-c[2]), 3)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", default=str(Path.home()/"almond_slam_runs"))
@@ -77,6 +161,15 @@ def main():
     ap.add_argument("--live-every", type=int, default=10, help="write frame.jpg/meta.json every N frames")
     ap.add_argument("--cloud-every", type=float, default=3.0, help="seconds between live 3D map updates")
     ap.add_argument("--max-live-points", type=int, default=400000)
+    ap.add_argument("--obstacles", action="store_true", help="report what stands on the floor around the camera, from the live depth picture, in meta.json")
+    ap.add_argument("--body-front", type=float, default=0.15, help="obstacles: ignore depth nearer than this many metres ahead of the camera, within --body-half of its centre line: the robot's own body")
+    ap.add_argument("--body-half", type=float, default=0.36)
+    ap.add_argument("--obstacle-res", type=int, default=640, help="obstacles: width of the depth picture used (height follows the camera's shape)")
+    ap.add_argument("--obstacle-dump", action="store_true", help="obstacles: also save the raw depth points to live/obs_dump.npz every 2 s, for tuning")
+    ap.add_argument("--overhang-height", type=float, default=0.40, help="obstacles: a cell with nothing lower than this many metres is reported as an overhang (\"over\"), which a low base may pass under; 0 = off")
+    ap.add_argument("--obstacle-height", type=float, default=0.03, help="obstacles: metres above the floor before depth alone counts something (depth is ~2 cm uneven on a flat floor)")
+    ap.add_argument("--look-threshold", type=float, default=5.0, help="obstacles: how unlike the floor a floor-level patch must look to count; lower = more sensitive, more false stops")
+    ap.add_argument("--no-look", action="store_true", help="obstacles: use depth only")
     args = ap.parse_args()
 
     run = Path(args.out_dir)/args.name; live = run/"live"
@@ -129,7 +222,7 @@ def main():
                     int(cc.resolution.width), int(cc.resolution.height)]
     except Exception:
         cam_info = None
-    pose = sl.Pose(); img = sl.Mat(); live_fpc = sl.FusedPointCloud()
+    pose = sl.Pose(); img = sl.Mat(); live_fpc = sl.FusedPointCloud(); xyz = sl.Mat(); oimg = sl.Mat(); obs_state = {}
     frames = tracked = 0; started = time.monotonic(); last_state = None; last_memory = None
     path: list[list[float]] = []; version = 0; live_n = 0
     # fast-motion guard: speed and turn rate from consecutive poses; mapping pauses while either is too high
@@ -207,6 +300,17 @@ def main():
                 tmp = live/"frame.tmp.jpg"; img.write(str(tmp))
                 try: os.replace(tmp, live/"frame.jpg")
                 except Exception: pass
+            obs = None
+            if args.obstacles:
+                try:
+                    osz = sl.Resolution(args.obstacle_res, args.obstacle_res * 5 // 8)
+                    zed.retrieve_measure(xyz, sl.MEASURE.XYZ, sl.MEM.CPU, osz); zed.retrieve_image(oimg, sl.VIEW.LEFT, sl.MEM.CPU, osz)
+                    pts = xyz.get_data()[:, :, :3]; pic = oimg.get_data(); Rw = np.asarray(pose.pose_data(sl.Transform()).m)[:3, :3]
+                    if args.obstacle_dump and time.monotonic() - obs_state.get("dumped", 0) > 2:
+                        obs_state["dumped"] = time.monotonic(); np.savez(str(live/"obs_dump.tmp.npz"), P=pts.astype(np.float32), R=Rw, img=pic[:, :, :3]); os.replace(live/"obs_dump.tmp.npz", live/"obs_dump.npz")
+                    t_obs = time.monotonic(); obs = find_obstacles(pts, Rw, obs_state, args, pic); obs["ms"] = round((time.monotonic() - t_obs) * 1000)
+                except Exception as e:
+                    obs = {"ok": False, "why": str(e)[:80]}
             shown = path if len(path) <= 500 else path[:: len(path)//500 + 1]
             tmpm = live/"meta.tmp"
             tmpm.write_text(json.dumps({
@@ -216,6 +320,7 @@ def main():
                 "fps": round(zed.get_current_fps(), 1), "frames": frames, "tracked": tracked,
                 "elapsed": round(time.monotonic()-started, 1), "pos": t, "path": shown,
                 "cam": cam_info,   # fx fy cx cy width height
+                "obs": obs,        # live obstacles round the camera (see find_obstacles), or null when off
                 "T": [round(float(x), 5) for x in np.asarray(pose.pose_data(sl.Transform()).m).reshape(-1)]}))  # world<-camera, row-major 4x4
             os.replace(tmpm, live/"meta.json")
 

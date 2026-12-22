@@ -33,6 +33,8 @@ Run every command from the repository folder on your own computer (called the Ma
 - What it does: loads the saved map from the scan you name, builds nothing new, and opens the 3D view with a green dot and the robot's outline where the camera thinks it is.
 - Needs: a finished scan with that name.
 - Starting: point the camera at something that was scanned. It recognises the map when the view is similar to one from the scan, so keep the camera on its mount at the same tilt.
+- Already running: if a session is already up (for example one that `./goto.sh` started), the command does not start a second one. It prints the links, reconnects the tunnel and restarts the status page if either has gone.
+- Two ways of finding the position: the ZED's own map match, and picture matching against the scan's pictures (section 10). The status page at `http://localhost:8094/` says LOCALIZED when either has it. The live view with the picture-matched position is `http://localhost:8089/viewer.html`; port 8088 is the robot's raw view.
 - What to watch: the status line starts at `map memory: SEARCHING`. `LOOP_CLOSED` or `OK` with the message "saved map recognised" means the position is real.
 - Stopping: press Ctrl+C in that terminal, or it ends by itself after 20 minutes. Nothing is saved.
 - Status: works on the test room when the camera is mounted as it was during the scan.
@@ -88,7 +90,7 @@ Run every command from the repository folder on your own computer (called the Ma
 ./goto.sh livingroom
 ```
 
-**This moves the robot.** Someone must be at the E-stop: it only knows the saved map and cannot see new obstacles or people.
+**This moves the robot.** Someone must be at the E-stop, and nobody should step in front of or beside it while it moves: it stops for things the forward camera sees, about half a second late, and sees nothing beside or behind it. See [DRIVING.md](DRIVING.md).
 
 - What it does: opens the map in your browser, waits for you to pick a target, plans the route, starts localization and Almond's Jog operation (base only, arms off) if they aren't running, waits until the saved map is recognised, then drives there.
 - Picking the target:
@@ -123,7 +125,131 @@ Run every command from the repository folder on your own computer (called the Ma
 - What it does: plans the route and starts localization. The viewer draws the route and tells you which way to steer. Nothing here moves the robot; you drive with Teleoperation.
 - Checking the driver's logic without moving: run `python3 shadow_drive.py` alongside. It prints what it would command and why, and has no connection to the wheels.
 
+## 10. Localization status page and picture matching
+
+```bash
+./localize.sh livingroom
+```
+
+- Starts by itself with `localize.sh` and `goto.sh` when `.venv` has numpy and opencv and the scan has pictures (`scans/<name>/keyframes/`).
+- Status page: `http://localhost:8094/` shows the live picture, whether the robot is localized, how many points agree, the live obstacle cells in red and overhangs in yellow.
+- The position is carried by the ZED's motion tracking between picture matches, for up to 2.5 m (see Settings).
+
+One-off checks, none of which touch the wheels:
+
+```bash
+.venv/bin/python relocalize_test.py livingroom --live
+```
+
+```bash
+.venv/bin/python relocalize_test.py livingroom --validate
+```
+
+```bash
+.venv/bin/python relocalize_test.py livingroom --image frame.jpg
+```
+
+- `--live` locates the current camera picture once. `--validate` scores the method on the scan's own pictures. `--image` locates one saved picture.
+
+## 11. Tighten label boxes
+
+```bash
+.venv/bin/python tighten_labels.py livingroom
+```
+
+- What it does: fits an angled rectangle to the map points inside each label's drawn box and prints what it would change. Add `--write` to save it; the old labels go to `labels.before_tighten.json`.
+- A fit is only accepted when it is clearly smaller than the drawn box. Labels it cannot separate from their surroundings are left alone: redraw those with `./label.sh`.
+
+## 12. Compare picture matchers
+
+```bash
+.venv/bin/python compare_matchers.py livingroom --xfeat /path/to/accelerated_features
+```
+
+- What it does: compares SIFT with XFeat, each with and without spreading matches across the picture, on scan pictures, dimmed and blurred copies, and `--live` pictures. Needs torch in `.venv` and a checkout of the XFeat repository (not included here).
+
+## 13. Dry run of the driver
+
+```bash
+python3 drive_route.py --url http://localhost:8089 --camera-ahead 0.225 --camera-left 0.028 --max-seconds 8
+```
+
+- What it does: runs the whole driver against the live position and prints what it would command. Without `--go` nothing is sent to the wheels. Writes `drive_log_dry.csv`.
+- Use your own camera offsets. Without them the driver thinks the camera is at the base's centre.
+
+## 14. Stop everything
+
+```bash
+./goto.sh --stop
+```
+
+- Stops localization, the status page, Jog and the command tunnel. Run it before Teleoperation or `scan.sh`, and when you are done for the day.
+
+## Settings
+
+Set these in `config.local`, or in front of a command for one run, for example `SLAM_TIGHT=0 ./goto.sh livingroom`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SLAM_ROBOT` | `axol` | SSH host of the robot's computer |
+| `SLAM_CAMERA_SERIAL` | empty | ZED serial number to open; empty means the first camera found |
+| `SLAM_BASE_SIZE` | 0.606 | Width of the square base in metres |
+| `SLAM_CAM_AHEAD`, `SLAM_CAM_LEFT` | 0, 0 | Where the camera sits relative to the base's centre, in metres. Measure these for your robot |
+| `SLAM_BODY_MARGIN` | 0.10 | How far past the base's sides the camera ignores as the robot's own body |
+| `SLAM_OBSTACLE_OPTS` | `--depth neural` | Extra options for the robot-side obstacle detector |
+| `SLAM_OVERHANG_HEIGHT` | 0.40 | A cell with nothing lower than this is reported as an overhang |
+| `SLAM_PASS_UNDER` | 0 | 1 lets the base pass under overhangs that were there when the drive began. Off by default: from above a solid shelf looks like a table top |
+| `SLAM_OBSTACLE_STOP` | 0.20 | Stop for a live obstacle this far ahead in the direction of travel |
+| `SLAM_OBSTACLE_MIN_CELLS` | 2 | Obstacle cells with fewer touching neighbours than this are ignored as noise; 1 keeps every cell |
+| `SLAM_ARM_ZONE` | `0.0,0.2,0.48,0.66` | Strip beside each front corner treated as the robot's own arm; empty switches it off |
+| `SLAM_TIGHT` | 1 | 0 switches off tight passes (fine planning through narrow gaps) |
+| `SLAM_THIN_MAX` | 0.03 | Last resort for a tight pass: plan as if the base were up to this much narrower per side. It may touch. 0 switches it off |
+| `SLAM_ODOMETRY` | 1 | 0 drives on the camera position alone, without the wheel odometry filter |
+| `SLAM_ODO_LINEAR`, `SLAM_ODO_TURN` | 0.90, 0.95 | Scale applied to the wheels' reported distance and turning |
+| `SLAM_CAMERA_AGE` | 0.3 | Assumed age of a camera position in seconds |
+| `SLAM_CARRY_M`, `SLAM_CARRY_DEG`, `SLAM_CARRY_S` | 2.5, 540, 180 | How far, how much turning and how long the position is carried by motion tracking after the last picture match |
+
+## Ports on the Mac
+
+| Port | What is there |
+|---|---|
+| 8088 | The robot's live session (viewer, `meta.json`, `frame.jpg`), through an SSH tunnel |
+| 8089 | The same session with the picture-matched position filled in |
+| 8094 | Localization status page |
+| 8093 | The target picker for `goto.sh` |
+| 8091, 8092 | Labeling and reprocessed-map viewers |
+| 8001 | Tunnel to the robot's control panel, used for Jog |
+
+## On the robot
+
+Everything below is read-only and is safe to run at any time. Replace `axol` with your `SLAM_ROBOT`.
+
+```bash
+ssh axol 'ls ~/almond_slam_runs'
+```
+
+```bash
+ssh axol "pgrep -fl 'live_capture.py|zed_slam.py'"
+```
+
+```bash
+ssh axol 'curl -k -s https://127.0.0.1:8001/api/op/status'
+```
+
+```bash
+ssh axol 'curl -k -s https://127.0.0.1:8001/api/jog/state'
+```
+
+- `~/almond_slam_runs/<name>/` holds each scan's recording and `map.area`. `<name>_loc` is the working folder of a localization session and is recreated each time.
+- `~/live_capture.py` is copied to the robot by `scan.sh` and `localize.sh` every time they start, so the robot always runs the version in this repository.
+- The second command shows whether a camera session is running. Only one can run at a time.
+- The third shows which Almond operation is running (`"command":"jog"` while `goto.sh` is in use). Jog and Teleoperation cannot run together, and Jog does not take the hand controller.
+- The fourth shows the base's state under Jog, including any wheel fault.
+- The scripts never need `sudo` on the robot.
+
 ## Test status of driving
 
 - Three real drives worked in the test room at 0.05 m/s: two to labeled places and one to a picked spot and heading.
+- Later real drives, one each: stopping and resuming for live obstacles; a tight pass (planned and followed for about 1.3 m); a drive that ended early when picture matching lost the position. One drive made contact with a person who stepped in front during a tight pass; the stop rule was changed afterwards (see [DRIVING.md](DRIVING.md)) and that change has only been tested in simulation.
+- Not yet run on the robot: stopping for something that arrives during a tight pass, re-planning after a block, passing under overhangs, the narrower-base fallback, and the final turn after a tight pass.
 - `./goto.sh --stop` and Ctrl+C while the robot is moving have not been exercised on the robot. Ctrl+C was tested in dry-run and zeros-only modes.

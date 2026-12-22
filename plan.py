@@ -102,12 +102,12 @@ def main():
         except Exception: sys.exit(f"'{spec}' is not a label in this scan ({', '.join(l['name'] for l in labels) or 'no labels yet'}) and not x,y coordinates.")
         return nearest_free(x, y), spec
 
-    exact = None
+    exact = None; approach_from = None
     if args.at:
         try: ex, ey = [float(v) for v in args.at.split(",")]
         except Exception: sys.exit("--at needs x,y in metres, e.g. --at 0.4,1.1")
-        # the base (plus 3 cm) must not overlap anything in the map at the target pose
-        hd = math.radians(args.heading or 0.0); fx, fy = math.cos(hd), math.sin(hd); half = BASE / 2 + 0.03; ecx, ecy = cell(ex, ey); r = int(half * 1.5 / RES) + 1
+        # the base itself must not overlap anything in the map at the target pose (no extra margin: the live obstacle stop guards the last centimetres)
+        hd = math.radians(args.heading or 0.0); fx, fy = math.cos(hd), math.sin(hd); half = BASE / 2; ecx, ecy = cell(ex, ey); r = int(half * 1.5 / RES) + 1
         for cy in range(max(0, ecy - r), min(H, ecy + r + 1)):
             for cx in range(max(0, ecx - r), min(W, ecx + r + 1)):
                 if not obstacle[cy * W + cx]: continue
@@ -115,6 +115,25 @@ def main():
                 if abs(dx * fx + dy * fy) < half and abs(-dx * fy + dy * fx) < half: sys.exit(f"The robot would overlap something in the map at {ex:.2f},{ey:.2f} facing {args.heading or 0:.0f} deg. Pick a spot a little further away.")
         goal, goal_name = nearest_free(ex, ey, maxr=0.8), "picked spot"; exact = [round(ex, 3), round(ey, 3)]
         if goal is None: sys.exit(f"No driveable floor within 0.8 m of {ex:.2f},{ey:.2f}: the robot cannot get close enough to slide there.")
+        # a fixed way in: end the route straight behind the spot (along the heading it must face), so the robot lines up there
+        # and drives the last stretch forward. The same pick then always ends the same way, with the camera looking where it goes.
+        def clear_at(px, py):
+            pcx, pcy = cell(px, py)
+            for cy in range(max(0, pcy - r), min(H, pcy + r + 1)):
+                for cx in range(max(0, pcx - r), min(W, pcx + r + 1)):
+                    if not obstacle[cy * W + cx]: continue
+                    dx, dy = x0 + (cx + .5) * RES - px, y0 + (cy + .5) * RES - py
+                    if abs(dx * fx + dy * fy) < half and abs(-dx * fy + dy * fx) < half: return False
+            return True
+        if args.heading is not None:
+            for back in (0.8, 0.7, 0.6, 0.5, 0.4, 0.3):      # the longer the straight run in, the gentler the curve onto it
+                ax, ay = ex - back * fx, ey - back * fy; acx, acy = cell(ax, ay)
+                if not (0 <= acx < W and 0 <= acy < H): continue
+                # the route ends at the line-up point if the planner may drive there, else at the nearest floor it may (a short slide away)
+                end = (acx, acy) if free[acy * W + acx] else nearest_free(ax, ay, maxr=0.5)
+                if end is None: continue
+                if all(clear_at(ex - t * 0.05 * fx, ey - t * 0.05 * fy) for t in range(int(back / 0.05) + 2)):
+                    approach_from = [round(ax, 3), round(ay, 3)]; goal = end; break
     elif args.to:
         goal, goal_name = resolve(args.to)
         if goal is None: sys.exit(f"No driveable floor within 2.5 m of '{args.to}'. Try a smaller --margin.")
@@ -137,11 +156,12 @@ def main():
     reach = sum(1 for v in dist if v < INF)
     nav = {"scan": args.scan, "made": time.strftime("%Y-%m-%d %H:%M"), "goal": world(*goal), "goal_name": goal_name,
            "origin": [round(x0, 3), round(y0, 3)], "res": RES, "w": W, "h": H, "floor_z": round(floor, 3),
-           "margin": args.margin, "robot": BASE, "goal_exact": exact, "goal_heading": args.heading,
+           "margin": args.margin, "robot": BASE, "goal_exact": exact, "goal_heading": args.heading, "approach_from": approach_from,
            "dist": [(-1 if v == INF else round(v, 2)) for v in dist],
            "cells": "".join("#" if obstacle[c] else ("." if free[c] else ("x" if floorc[c] else " ")) for c in range(W * H))}
     print(f"floor map {W}x{H} cells ({W*RES:.1f} x {H*RES:.1f} m): floor {sum(floorc)*RES*RES:.1f} m2, driveable after keep-out {sum(free)*RES*RES:.1f} m2, reachable from goal {reach*RES*RES:.1f} m2")
     print(f"goal '{goal_name}' -> driveable spot at {nav['goal']}" + (f", then slide {math.hypot(exact[0]-nav['goal'][0], exact[1]-nav['goal'][1]):.2f} m to {exact}" if exact else "") + (f", facing {args.heading:.0f} deg" if args.heading is not None else ""))
+    if exact: print("approach: " + (f"curves onto a straight line that starts {math.hypot(exact[0]-approach_from[0], exact[1]-approach_from[1]):.2f} m behind the spot, and drives forward along it, already facing the right way" if approach_from else "no clear straight way in from behind the spot: it will slide in from the end of the route (less repeatable)"))
     if args.start:
         s, sname = resolve(args.start)
         if s is None or dist[s[1] * W + s[0]] == INF: print(f"NO ROUTE from '{args.start}' to '{goal_name}' with a {args.margin} m margin.")

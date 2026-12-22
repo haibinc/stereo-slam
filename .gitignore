@@ -17,3 +17,12 @@ __pycache__/
 sv/
 runs/
 config.local
+.venv/
+relocalize_test.jpg
+.reloc_live/
+.reloc_watch.log
+drive_log_dry.csv
+# pictures made while testing: they show the room
+*_sim.jpg
+in_the_way.jpg
+.goto_*.log

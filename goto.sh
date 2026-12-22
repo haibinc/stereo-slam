@@ -72,6 +72,8 @@ else python3 "$PROJ/plan.py" "$SCAN" --to "$GOAL" --margin 0.2 || exit 1; fi
 OP=$(api '' /api/op/status); OPCMD=$(echo "$OP" | field session.command); OPRUN=$(echo "$OP" | field running)
 if [ "$OPRUN" = "True" ] && [ "$OPCMD" != "jog" ]; then echo "Almond is running '$OPCMD'. Stop it in the control panel, then run this again."; exit 1; fi
 
+# where to read the position: the picture-matching feed (started by localize.sh) when it is up, else the robot's own
+pose_url() { if curl -s -m 2 -o /dev/null -f http://localhost:8089/meta.json; then echo http://localhost:8089; else echo http://localhost:8088; fi; }
 # localization: reuse a running session for this scan, otherwise start one
 CAP=$(rsh "pgrep -af '[l]ive_capture.py' | grep -v 'bash -c'"); START_LOC=1
 if [ -n "$CAP" ]; then
@@ -101,7 +103,8 @@ echo "==> Waiting for Jog and for the saved map to be recognised (Ctrl+C to give
 READY=0; LAST=""
 for i in $(seq 1 60); do
   J=$(curl -k -s -m 3 https://127.0.0.1:8001/api/jog/state | field ready)
-  M=$(curl -s -m 3 http://localhost:8088/meta.json | python3 -c 'import sys,json
+  POSE=$(pose_url)
+  M=$(curl -s -m 3 $POSE/meta.json | python3 -c 'import sys,json
 try: m=json.load(sys.stdin); print("recognised" if m.get("state")=="OK" and not m.get("waiting_for_map") and m.get("T") else "tracking %s, map %s" % (m.get("state"), m.get("memory")))
 except Exception: print("starting")')
   [ "$J" = "True" ] && [ "$M" = "recognised" ] && { READY=1; break; }
@@ -115,5 +118,6 @@ if [ $READY != 1 ]; then
   exit 1
 fi
 
+[ "$POSE" = http://localhost:8089 ] && echo "    Position source: $(curl -s -m 3 $POSE/meta.json | python3 -c 'import sys,json; print({"pictures":"picture matching (ZED has not recognised its map)","zed":"ZED map"}.get(json.load(sys.stdin).get("source"),"?"))')"
 echo "==> Driving to $GOAL. Ctrl+C stops the robot. Keep the path clear and stay at the E-stop."
-cd "$PROJ" && exec python3 drive_route.py --go --speed "$SPEED" --turn 8 --robot 127.0.0.1 --camera-ahead "$SLAM_CAM_AHEAD" --camera-left "$SLAM_CAM_LEFT"
+cd "$PROJ" && exec python3 drive_route.py --go --speed "$SPEED" --turn 8 --robot 127.0.0.1 --camera-ahead "$SLAM_CAM_AHEAD" --camera-left "$SLAM_CAM_LEFT" --url "$POSE"
